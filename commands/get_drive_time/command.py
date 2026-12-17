@@ -37,6 +37,18 @@ from jarvis_command_sdk import (
     RequestInformation,
 )
 
+# Board tiles came with SDK 0.25.0; on an older node the command works and offers no tile.
+try:
+    from jarvis_command_sdk import BoardTile, ValueTile
+except ImportError:  # pragma: no cover - older SDK
+    BoardTile = ValueTile = None
+
+try:
+    from jarvis_command_sdk import get_home_context
+except ImportError:  # pragma: no cover - an SDK before home_context
+    def get_home_context():
+        return None
+
 from drive_time_shared.location_resolver import resolve_destination
 from drive_time_shared.routing_service import RoutingService
 
@@ -196,6 +208,59 @@ class GetDriveTimeCommand(IJarvisCommand):
                 expected_parameters={"destination": "the nearest Costco"},
             ),
         ]
+
+    @property
+    def board_tiles(self) -> list:
+        if BoardTile is None:
+            return []
+        # The store's sample (SDK 0.26.0); an older SDK's BoardTile has no preview.
+        preview = {}
+        if "preview" in getattr(BoardTile, "__dataclass_fields__", {}):
+            preview["preview"] = ValueTile(
+                value="23 min", label="To work", icon="car", detail="11.4 mi · via I-93 S",
+            )
+        return [
+            BoardTile(
+                id="drive",
+                title="Drive time",
+                shape="value",
+                description="Minutes to a destination with current traffic, and the distance",
+                params=[
+                    JarvisParameter(
+                        "destination", "string", required=True,
+                        description="Where to: an address or place name",
+                    ),
+                    JarvisParameter(
+                        "origin", "string", required=False, default=None,
+                        description="Where from; empty uses your home location",
+                    ),
+                ],
+                refresh_seconds=300,
+                **preview,
+            ),
+        ]
+
+    def tile_data(self, tile_id: str, params: Dict[str, Any], request_info: RequestInformation):
+        """The "drive" tile: minutes to the destination with current traffic, and the distance."""
+        if tile_id != "drive":
+            raise ValueError(f"Unknown tile {tile_id!r}")
+        destination = (params.get("destination") or "").strip()
+        if not destination:
+            raise ValueError("No destination")
+        hc = getattr(request_info, "home_context", None) or get_home_context() or {}
+        origin = (params.get("origin") or "").strip() or hc.get("location") or _storage.get_secret("HOME_ADDRESS")
+        if not origin:
+            raise ValueError("No home location: set the household location or the tile's origin")
+        api_key = _storage.get_secret("GOOGLE_MAPS_API_KEY")
+        if not api_key:
+            raise ValueError("No Google Maps API key: add one in the package's settings")
+        result = RoutingService(api_key).get_drive_time(origin, destination, departure_time=datetime.now(timezone.utc))
+        if not result:
+            raise ValueError(f"No driving route to {destination}")
+        detail = result.distance_text + (f" · via {result.summary}" if result.summary else "")
+        return ValueTile(
+            value=f"{result.best_duration_minutes} min", label=f"To {destination}", icon="car", detail=detail,
+        )
 
     def run(
         self, request_info: RequestInformation, **kwargs: Any
